@@ -21,7 +21,8 @@ let appState = {
     playerCount: 0,
     votedMembers: [],
     celebrationEmoji: '🎉',
-    wasDisconnected: false
+    wasDisconnected: false,
+    sessionToken: null
 };
 
 // Fibonacci scale
@@ -62,6 +63,25 @@ document.addEventListener('DOMContentLoaded', () => {
     const roomParam = params.get('room');
     if (roomParam) {
         pendingJoinRoomCode = roomParam.toUpperCase();
+
+        // Page refresh: if this room matches a stored session, rejoin immediately
+        let storedSession = null;
+        try {
+            storedSession = JSON.parse(sessionStorage.getItem('pointBattleSession') || 'null');
+        } catch (e) {
+            storedSession = null;
+        }
+        if (storedSession && storedSession.roomCode === pendingJoinRoomCode
+            && storedSession.userName && storedSession.sessionToken) {
+            pendingUserName = storedSession.userName;
+            appState.sessionToken = storedSession.sessionToken;
+            socket.emit('joinRoom', {
+                roomCode: pendingJoinRoomCode,
+                userName: storedSession.userName,
+                sessionToken: storedSession.sessionToken
+            });
+        }
+
         homePage.classList.add('hidden');
         joinPage.classList.remove('hidden');
         fetch(`/api/room/${encodeURIComponent(pendingJoinRoomCode)}`)
@@ -145,6 +165,15 @@ function showError(message) {
     errorDiv.textContent = message;
     errorDiv.classList.remove('hidden');
     setTimeout(() => errorDiv.classList.add('hidden'), 5000);
+}
+
+// Persist session so a refresh or temporary disconnect can rejoin
+function saveSession() {
+    sessionStorage.setItem('pointBattleSession', JSON.stringify({
+        roomCode: appState.roomCode,
+        userName: appState.userName,
+        sessionToken: appState.sessionToken
+    }));
 }
 
 // Show toast notification
@@ -907,6 +936,7 @@ function designateHost(memberId) {
 // Leave room
 function leaveRoom() {
     if (confirm('Are you sure you want to leave the room?')) {
+        sessionStorage.removeItem('pointBattleSession');
         socket.emit('leaveRoom');
         window.location.href = window.location.origin + window.location.pathname;
     }
@@ -938,6 +968,8 @@ socket.on('roomCreated', (data) => {
     appState.playerCount = data.playerCount || 0;
     appState.votedMembers = data.votedMembers || [];
     appState.wasDisconnected = false;
+    appState.sessionToken = data.sessionToken || null;
+    saveSession();
 
     updateRoomDisplay();
     updateRoleDisplay();
@@ -969,6 +1001,7 @@ socket.on('roomJoined', (data) => {
     appState.playerCount = data.playerCount || 0;
     appState.votedMembers = data.votedMembers || [];
     appState.wasDisconnected = false;
+    appState.sessionToken = data.sessionToken || null;
 
     // Find self and set role
     const self = appState.members.find(m => m.id === socket.id);
@@ -976,6 +1009,7 @@ socket.on('roomJoined', (data) => {
         appState.currentRole = self.role;
         appState.userName = self.name;
     }
+    saveSession();
 
     updateRoomDisplay();
     updateRoleDisplay();
@@ -1224,7 +1258,8 @@ socket.on('connect', () => {
         showToast('Restoring room connection...', 'info');
         socket.emit('joinRoom', {
             roomCode: appState.roomCode,
-            userName: appState.userName
+            userName: appState.userName,
+            sessionToken: appState.sessionToken
         });
     }
 });

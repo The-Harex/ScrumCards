@@ -43,6 +43,7 @@ const MAX_NAME_LENGTH = 60;
 const MAX_ROOM_NAME_LENGTH = 100;
 const MAX_STORY_TITLE_LENGTH = 120;
 const MAX_STORY_DESCRIPTION_LENGTH = 1000;
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 60000;
 
 function cleanText(value, maxLength) {
     if (typeof value !== 'string') return '';
@@ -98,6 +99,79 @@ function promoteNextHost(room) {
     return newHost;
 }
 
+// Shared cleanup for disconnect and leaveRoom. With allowReconnect (disconnect
+// only), the member's identity is held in pendingReconnects for the grace period.
+function handleMemberExit(socket, { allowReconnect }) {
+    const roomCode = socket.roomCode;
+    socket.roomCode = null;
+    if (!roomCode) return;
+
+    const room = rooms.get(roomCode);
+    if (!room) {
+        socket.leave(roomCode);
+        return;
+    }
+
+    const leavingMember = room.members.get(socket.id);
+    if (!leavingMember) {
+        socket.leave(roomCode);
+        return;
+    }
+
+    room.members.delete(socket.id);
+    room.votes.delete(socket.id);
+    if (socket.sessionToken) {
+        room.activeSessions.delete(socket.sessionToken);
+    }
+    socket.leave(roomCode);
+
+    if (allowReconnect && socket.sessionToken) {
+        const token = socket.sessionToken;
+        const timer = setTimeout(() => {
+            room.pendingReconnects.delete(token);
+            if (room.hostReclaimToken === token) {
+                room.hostReclaimToken = null;
+            }
+            if (room.members.size === 0 && room.pendingReconnects.size === 0) {
+                rooms.delete(roomCode);
+                console.log(`Room ${roomCode} closed - all members left`);
+            } else if (room.members.size > 0 && !Array.from(room.members.values()).some(m => m.isHost)) {
+                promoteNextHost(room);
+            }
+        }, RECONNECT_GRACE_MS);
+        room.pendingReconnects.set(token, {
+            name: leavingMember.name,
+            role: leavingMember.role,
+            joinedAt: leavingMember.joinedAt,
+            timer
+        });
+        if (leavingMember.isHost && room.hostReclaimToken === null) {
+            room.hostReclaimToken = token;
+        }
+    }
+
+    if (room.members.size === 0 && room.pendingReconnects.size === 0) {
+        rooms.delete(roomCode);
+        console.log(`Room ${roomCode} closed - all members left`);
+        return;
+    }
+
+    if (leavingMember.isHost && room.members.size > 0) {
+        promoteNextHost(room);
+    }
+
+    // Notify remaining members
+    io.to(room.code).emit('memberLeft', {
+        member: leavingMember,
+        members: Array.from(room.members.values())
+    });
+
+    // Update vote count
+    emitVoteUpdate(room);
+
+    console.log(`${leavingMember.name} left room ${roomCode}`);
+}
+
 io.on('connection', (socket) => {
     console.log('User connected:', socket.id);
 
@@ -122,6 +196,9 @@ io.on('connection', (socket) => {
             votingActive: false,
             votesRevealed: false,
             celebrationEmoji: '🎉',
+            activeSessions: new Map(),
+            pendingReconnects: new Map(),
+            hostReclaimToken: null,
             createdAt: new Date()
         };
 
@@ -134,6 +211,10 @@ io.on('connection', (socket) => {
             joinedAt: new Date()
         });
 
+        const sessionToken = uuidv4();
+        socket.sessionToken = sessionToken;
+        room.activeSessions.set(sessionToken, socket.id);
+
         rooms.set(roomCode, room);
         socket.join(roomCode);
         socket.roomCode = roomCode;
@@ -142,6 +223,7 @@ io.on('connection', (socket) => {
             roomCode,
             roomName,
             isHost: true,
+            sessionToken,
             members: Array.from(room.members.values()),
             stories: room.stories,
             ...getVoteStatus(room)
@@ -154,6 +236,7 @@ io.on('connection', (socket) => {
     socket.on('joinRoom', (payload = {}) => {
         const roomCode = normalizeRoomCode(payload.roomCode);
         const userName = cleanText(payload.userName, MAX_NAME_LENGTH);
+        const sessionToken = typeof payload.sessionToken === 'string' ? payload.sessionToken : null;
         if (!roomCode || !userName) {
             socket.emit('error', { message: 'Room code and your name are required.' });
             return;
@@ -166,23 +249,90 @@ io.on('connection', (socket) => {
             return;
         }
 
-        // Check if name already exists
-        const existingMember = Array.from(room.members.values()).find(m => m.name === userName);
-        if (existingMember) {
-            socket.emit('error', { message: 'Someone with that name is already in the room.' });
-            return;
+        // Reconnect: a valid session token restores the previous identity
+        let restored = null;
+        if (sessionToken) {
+            const activeSocketId = room.activeSessions.get(sessionToken);
+            if (activeSocketId && activeSocketId !== socket.id) {
+                // Server hasn't noticed the old socket dropped yet - evict it
+                const oldMember = room.members.get(activeSocketId);
+                if (oldMember) {
+                    restored = {
+                        name: oldMember.name,
+                        role: oldMember.role,
+                        joinedAt: oldMember.joinedAt,
+                        wasHost: oldMember.isHost
+                    };
+                    room.members.delete(activeSocketId);
+                    room.votes.delete(activeSocketId);
+                }
+                room.activeSessions.delete(sessionToken);
+                const oldSocket = io.sockets.sockets.get(activeSocketId);
+                if (oldSocket) {
+                    oldSocket.roomCode = null;
+                    oldSocket.leave(roomCode);
+                    oldSocket.disconnect(true);
+                }
+            } else if (room.pendingReconnects.has(sessionToken)) {
+                const pending = room.pendingReconnects.get(sessionToken);
+                clearTimeout(pending.timer);
+                room.pendingReconnects.delete(sessionToken);
+                restored = { name: pending.name, role: pending.role, joinedAt: pending.joinedAt, wasHost: false };
+            }
         }
 
-        room.members.set(socket.id, {
-            id: socket.id,
-            name: userName,
-            role: 'player',
-            isHost: false,
-            joinedAt: new Date()
-        });
+        if (!restored) {
+            // Check if name already exists (including names held by disconnected members)
+            const nameTaken = Array.from(room.members.values()).some(m => m.name === userName)
+                || Array.from(room.pendingReconnects.values()).some(p => p.name === userName);
+            if (nameTaken) {
+                socket.emit('error', { message: 'Someone with that name is already in the room.' });
+                return;
+            }
+        }
 
+        const member = {
+            id: socket.id,
+            name: restored ? restored.name : userName,
+            role: restored ? restored.role : 'player',
+            isHost: false,
+            joinedAt: restored ? restored.joinedAt : new Date()
+        };
+        room.members.set(socket.id, member);
+
+        const newToken = uuidv4();
+        socket.sessionToken = newToken;
+        room.activeSessions.set(newToken, socket.id);
         socket.join(roomCode);
         socket.roomCode = roomCode;
+
+        let hostChanged = false;
+
+        // Evicted-socket reconnect: the old member kept host, keep it on the new socket
+        if (restored && restored.wasHost) {
+            member.isHost = true;
+            room.hostId = socket.id;
+            hostChanged = true;
+        }
+
+        // Original host reclaiming within the grace period
+        if (restored && room.hostReclaimToken === sessionToken) {
+            room.hostReclaimToken = null;
+            for (const roomMember of room.members.values()) {
+                roomMember.isHost = false;
+            }
+            member.isHost = true;
+            room.hostId = socket.id;
+            hostChanged = true;
+        }
+
+        // Nobody left is host (e.g. everyone was disconnected) - make the joiner host;
+        // the original host can still reclaim later
+        if (!Array.from(room.members.values()).some(m => m.isHost)) {
+            member.isHost = true;
+            room.hostId = socket.id;
+            hostChanged = true;
+        }
 
         // Get current story if any
         const currentStory = getCurrentStory(room);
@@ -190,7 +340,8 @@ io.on('connection', (socket) => {
         socket.emit('roomJoined', {
             roomCode: room.code,
             roomName: room.name,
-            isHost: false,
+            isHost: member.isHost,
+            sessionToken: newToken,
             members: Array.from(room.members.values()),
             stories: room.stories,
             currentStoryIndex: room.currentStoryIndex,
@@ -207,9 +358,15 @@ io.on('connection', (socket) => {
             member: room.members.get(socket.id),
             members: Array.from(room.members.values())
         });
+        if (hostChanged) {
+            io.to(room.code).emit('hostChanged', {
+                newHost: member,
+                members: Array.from(room.members.values())
+            });
+        }
         emitVoteUpdate(room);
 
-        console.log(`${userName} joined room ${roomCode}`);
+        console.log(`${member.name} joined room ${roomCode}`);
     });
 
     // Toggle role (player/spectator)
@@ -478,82 +635,14 @@ io.on('connection', (socket) => {
         console.log(`Revote started for story ${storyIndex} in room ${room.code}`);
     });
 
-    // Handle disconnection
+    // Handle disconnection (grants a reconnect grace period)
     socket.on('disconnect', () => {
-        const roomCode = socket.roomCode;
-        if (!roomCode) return;
-
-        const room = rooms.get(roomCode);
-        if (!room) return;
-
-        const leavingMember = room.members.get(socket.id);
-        room.members.delete(socket.id);
-        room.votes.delete(socket.id);
-
-        if (room.members.size === 0) {
-            rooms.delete(roomCode);
-            console.log(`Room ${roomCode} closed - all members left`);
-            return;
-        }
-
-        if (leavingMember && leavingMember.isHost) {
-            promoteNextHost(room);
-        }
-
-        // Notify remaining members
-        io.to(room.code).emit('memberLeft', {
-            member: leavingMember,
-            members: Array.from(room.members.values())
-        });
-
-        // Update vote count
-        emitVoteUpdate(room);
-
-        console.log(`${leavingMember?.name || 'Unknown'} left room ${roomCode}`);
+        handleMemberExit(socket, { allowReconnect: true });
     });
 
-    // Leave room manually - performs same cleanup as disconnect
+    // Leave room manually - same cleanup, but no reconnect grace
     socket.on('leaveRoom', () => {
-        const roomCode = socket.roomCode;
-        if (!roomCode) return;
-
-        const room = rooms.get(roomCode);
-        if (!room) {
-            socket.leave(roomCode);
-            socket.roomCode = null;
-            return;
-        }
-
-        const leavingMember = room.members.get(socket.id);
-        room.members.delete(socket.id);
-        room.votes.delete(socket.id);
-
-        // Leave the socket.io room
-        socket.leave(roomCode);
-        socket.roomCode = null;
-
-        // If room is empty, delete it
-        if (room.members.size === 0) {
-            rooms.delete(roomCode);
-            console.log(`Room ${roomCode} closed - all members left`);
-            return;
-        }
-
-        // If host left, assign new host (first-in strategy)
-        if (leavingMember && leavingMember.isHost) {
-            promoteNextHost(room);
-        }
-
-        // Notify remaining members
-        io.to(room.code).emit('memberLeft', {
-            member: leavingMember,
-            members: Array.from(room.members.values())
-        });
-
-        // Update vote count
-        emitVoteUpdate(room);
-
-        console.log(`${leavingMember?.name || 'Unknown'} manually left room ${roomCode}`);
+        handleMemberExit(socket, { allowReconnect: false });
     });
 });
 
