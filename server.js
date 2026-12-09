@@ -254,6 +254,12 @@ io.on('connection', (socket) => {
         if (sessionToken) {
             const activeSocketId = room.activeSessions.get(sessionToken);
             if (activeSocketId && activeSocketId !== socket.id) {
+                const oldSocket = io.sockets.sockets.get(activeSocketId);
+                // A fresh page load with a live existing session means a second tab
+                if (payload.freshLoad === true && oldSocket && oldSocket.connected) {
+                    socket.emit('error', { message: "You're already in this room in another tab." });
+                    return;
+                }
                 // Server hasn't noticed the old socket dropped yet - evict it
                 const oldMember = room.members.get(activeSocketId);
                 if (oldMember) {
@@ -267,7 +273,6 @@ io.on('connection', (socket) => {
                     room.votes.delete(activeSocketId);
                 }
                 room.activeSessions.delete(sessionToken);
-                const oldSocket = io.sockets.sockets.get(activeSocketId);
                 if (oldSocket) {
                     oldSocket.roomCode = null;
                     oldSocket.leave(roomCode);

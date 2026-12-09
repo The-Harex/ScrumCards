@@ -28,6 +28,9 @@ let appState = {
 // Fibonacci scale
 const FIBONACCI_SCALE = [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, '?', '☕'];
 
+// How long a stored session is trusted for auto-rejoin after page load
+const RECONNECT_WINDOW_MS = 60000;
+
 const HTML_ESCAPE_CHARS = {
     '&': '&amp;',
     '<': '&lt;',
@@ -67,18 +70,21 @@ document.addEventListener('DOMContentLoaded', () => {
         // Page refresh: if this room matches a stored session, rejoin immediately
         let storedSession = null;
         try {
-            storedSession = JSON.parse(sessionStorage.getItem('pointBattleSession') || 'null');
+            storedSession = JSON.parse(localStorage.getItem('pointBattleSession') || 'null');
         } catch (e) {
             storedSession = null;
         }
         if (storedSession && storedSession.roomCode === pendingJoinRoomCode
-            && storedSession.userName && storedSession.sessionToken) {
+            && storedSession.userName && storedSession.sessionToken
+            && typeof storedSession.savedAt === 'number'
+            && Date.now() - storedSession.savedAt <= RECONNECT_WINDOW_MS) {
             pendingUserName = storedSession.userName;
             appState.sessionToken = storedSession.sessionToken;
             socket.emit('joinRoom', {
                 roomCode: pendingJoinRoomCode,
                 userName: storedSession.userName,
-                sessionToken: storedSession.sessionToken
+                sessionToken: storedSession.sessionToken,
+                freshLoad: true
             });
         }
 
@@ -167,14 +173,36 @@ function showError(message) {
     setTimeout(() => errorDiv.classList.add('hidden'), 5000);
 }
 
-// Persist session so a refresh or temporary disconnect can rejoin
+// Persist session so a refresh, temporary disconnect, or closed tab can rejoin
 function saveSession() {
-    sessionStorage.setItem('pointBattleSession', JSON.stringify({
+    localStorage.setItem('pointBattleSession', JSON.stringify({
         roomCode: appState.roomCode,
         userName: appState.userName,
-        sessionToken: appState.sessionToken
+        sessionToken: appState.sessionToken,
+        savedAt: Date.now()
     }));
 }
+
+// Keep savedAt fresh while the connection is alive; only touches our own entry
+// so a second tab with a different session doesn't overwrite it
+function refreshSessionTimestamp() {
+    if (!appState.roomCode || !appState.sessionToken) return;
+    let stored = null;
+    try {
+        stored = JSON.parse(localStorage.getItem('pointBattleSession') || 'null');
+    } catch (e) {
+        return;
+    }
+    if (!stored || stored.sessionToken !== appState.sessionToken) return;
+    stored.savedAt = Date.now();
+    localStorage.setItem('pointBattleSession', JSON.stringify(stored));
+}
+
+setInterval(() => {
+    if (socket.connected) refreshSessionTimestamp();
+}, 15000);
+
+window.addEventListener('pagehide', refreshSessionTimestamp);
 
 // Show toast notification
 function showToast(message, type = 'info') {
@@ -936,7 +964,15 @@ function designateHost(memberId) {
 // Leave room
 function leaveRoom() {
     if (confirm('Are you sure you want to leave the room?')) {
-        sessionStorage.removeItem('pointBattleSession');
+        let stored = null;
+        try {
+            stored = JSON.parse(localStorage.getItem('pointBattleSession') || 'null');
+        } catch (e) {
+            stored = null;
+        }
+        if (stored && stored.sessionToken === appState.sessionToken) {
+            localStorage.removeItem('pointBattleSession');
+        }
         socket.emit('leaveRoom');
         window.location.href = window.location.origin + window.location.pathname;
     }
